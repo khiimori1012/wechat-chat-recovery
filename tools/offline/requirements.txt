@@ -1,0 +1,2 @@
+# 请安装活跃维护的 pycryptodome，切勿安装早已停更的旧包 pycrypto
+pycryptodome>=3.20,<4.0

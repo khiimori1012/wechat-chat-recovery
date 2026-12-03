@@ -1,0 +1,80 @@
+name: macOS Build, Test & Hygiene Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Privacy and repository hygiene scan
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          root = Path(".")
+          forbidden_ext = {".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".journal"}
+          errors = []
+
+          for path in root.rglob("*"):
+              if ".git" in path.parts or "dist" in path.parts:
+                  continue
+              if not path.is_file():
+                  continue
+              if path.suffix.lower() in forbidden_ext or path.name.endswith(("-wal", "-shm", "-journal")):
+                  errors.append(f"Forbidden database artifact committed: {path}")
+                  continue
+              if path.suffix.lower() in {".png", ".icns", ".zip", ".jpg", ".jpeg"}:
+                  continue
+              if path.as_posix() == ".github/workflows/ci.yml":
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r"/Users/[A-Za-z0-9._-]+/", text):
+                  errors.append(f"Hardcoded macOS user home path found in {path}")
+              if "本机" + "资料" in text:
+                  errors.append(f"Private local folder marker found in {path}")
+              if "只读" + "预览版" in text:
+                  errors.append(f"Stale preview label found in {path}")
+              if re.search(r"localchat\.recovery\.preview|chat-recovery-preview|preview\.selectedRoots|chat\.preview\.work", text):
+                  errors.append(f"Stale preview identifier found in {path}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene scan passed: clean repository.")
+          PY
+
+      - name: Build universal macOS app bundle and zip
+        run: |
+          python3 -B desktop/Tools/build.py --force
+
+      - name: Verify SHA-256 and ditto unpack integrity
+        run: |
+          cd dist
+          shasum -a 256 -c WeChatChatRecovery-1.0.0-macOS.zip.sha256
+          TMP_UNPACK="$(mktemp -d)"
+          trap 'rm -rf "$TMP_UNPACK"' EXIT
+          ditto -x -k WeChatChatRecovery-1.0.0-macOS.zip "$TMP_UNPACK"
+          APP="$TMP_UNPACK/微信聊天恢复助手.app"
+          codesign --verify --strict --all-architectures "$APP"
+          lipo -archs "$APP/Contents/MacOS/ChatRecovery"
+          otool -L "$APP/Contents/MacOS/ChatRecovery"
+
+      - name: Run full desktop automated test suite
+        run: |
+          python3 -B desktop/Tests/check.py "./dist/微信聊天恢复助手.app" -v
+
+      - name: Install Python offline script dependencies and run synthetic tests
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r tools/offline/requirements.txt
+          python3 -B tools/offline/test_decrypt_one_db.py

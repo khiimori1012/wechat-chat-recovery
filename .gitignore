@@ -1,0 +1,37 @@
+# macOS & 编辑器
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# 构建与发布产物
+dist/
+build/
+*.app/
+*.zip
+*.sha256
+*.dmg
+
+# Python 虚拟环境与缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 绝对禁止提交任何真实数据库、日志、备份与密钥文件
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*key*.json
+*keys*.json
+*secret*
+private/
+backups/
+plans/
