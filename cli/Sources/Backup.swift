@@ -37,7 +37,7 @@ func isPermissionError(_ error: Error) -> Bool {
 func permissionDeniedIssue(_ context: String? = nil) -> Issue {
     let prefix = context.map { "没有权限访问「\($0)」。" } ?? "没有权限读取该文件夹或文件。"
     return Issue(
-        prefix + "请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选「微信聊天恢复助手」，或将微信备份复制到你有权访问的目录后再试。",
+        prefix + "请将备份复制到当前用户有权访问的目录后再试。",
         code: "permission_denied"
     )
 }
@@ -346,11 +346,11 @@ struct Stamp: Equatable {
 }
 
 struct Location: Identifiable, Equatable {
+    let id: String
     let root: URL
     let messageDir: URL
     let shards: [URL]
     let contact: URL?
-    var id: String { messageDir.path }
     var title: String { root.lastPathComponent }
 
     static func shardNumber(_ url: URL) -> UInt64? {
@@ -391,7 +391,14 @@ struct Location: Identifiable, Equatable {
     }
 
     static func discover(_ selected: URL) throws -> [Location] {
-        let url = selected.standardizedFileURL.resolvingSymlinksInPath()
+        guard let path = realpath(selected.standardizedFileURL.path, nil) else {
+            if errno == EACCES || errno == EPERM {
+                throw permissionDeniedIssue(selected.lastPathComponent)
+            }
+            throw Issue("请选择包含微信聊天资料的文件夹。")
+        }
+        let url = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        free(path)
         var isDir: ObjCBool = false
         guard files.fileExists(atPath: url.path, isDirectory: &isDir) else {
             // Check whether existence check failed due to permission denial on parent
@@ -447,7 +454,11 @@ struct Location: Identifiable, Equatable {
             for suffix in ["db_storage/message", "message", ""] {
                 guard let dir = descendant(candidate, suffix), folder(dir) else { continue }
                 let shards: [URL]
+                let identity: String
                 do {
+                    let directory = try lstatItem(dir)
+                    guard (directory.st_mode & S_IFMT) == S_IFDIR else { continue }
+                    identity = "\(directory.st_dev):\(directory.st_ino)"
                     shards = try Self.shards(in: dir)
                 } catch {
                     if isPermissionError(error) || (error as? Issue)?.code == "permission_denied" {
@@ -457,14 +468,14 @@ struct Location: Identifiable, Equatable {
                     throw error
                 }
                 guard !shards.isEmpty else { continue }
-                guard seen.insert(dir.path).inserted else { return true }
+                guard seen.insert(identity).inserted else { return true }
                 var root = candidate
                 if root.lastPathComponent == "message" { root.deleteLastPathComponent() }
                 if root.lastPathComponent == "db_storage" { root.deleteLastPathComponent() }
                 let contact = ["db_storage/contact/contact.db", "contact/contact.db", "contact.db"]
                     .compactMap { descendant(root, $0, isFile: true) }
                     .first { $0.standardizedFileURL.path.hasPrefix(url.standardizedFileURL.path + "/") }
-                found.append(Location(root: root, messageDir: dir, shards: shards, contact: contact))
+                found.append(Location(id: identity, root: root, messageDir: dir, shards: shards, contact: contact))
                 return true
             }
             return false
@@ -537,22 +548,13 @@ final class SecretBytes {
         }
     }
 
-    init(copying other: SecretBytes) {
-        self.count = other.count
-        if let src = other.storage, other.count > 0 {
-            let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: other.count)
-            ptr.initialize(from: src, count: other.count)
-            self.storage = ptr
-        } else {
-            self.storage = nil
-        }
-    }
-
-    var isWiped: Bool { count > 0 && storage == nil }
+    #if CHAT_RECOVERY_TEST_HOOKS
+    var isWiped: Bool { storage == nil }
+    #endif
 
     func withUnsafePointer<T>(_ body: (UnsafePointer<UInt8>) throws -> T) throws -> T {
         guard let storage else {
-            throw Issue("密钥已从内存中清除，请重新选择密钥文件。")
+            throw Issue("密钥已从内存中清除，请重新提供密钥文件。")
         }
         return try body(UnsafePointer(storage))
     }
@@ -571,6 +573,7 @@ final class SecretBytes {
 }
 
 final class Keys {
+    static let maximumFileSize = 4 * 1024 * 1024
     private struct KeyEntry: Decodable {
         let value: SecretBytes
 
@@ -592,15 +595,26 @@ final class Keys {
 
     init(file: URL) throws {
         try wrapFileOperation(file.lastPathComponent) {
-            guard try regular(file), let stamp = try Stamp(file), stamp.size <= 4_194_304 else {
-                throw Issue("密钥文件格式不匹配。请选择包含 keys 的 JSON 文件。")
+            try assertNoSymlink(file)
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
+                if errno == EACCES || errno == EPERM { throw permissionDeniedIssue(file.lastPathComponent) }
+                throw Issue("无法读取密钥 JSON，请选择普通的本地文件。")
             }
-            var rawData = try Data(contentsOf: file)
+            let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? reader.close() }
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size <= Self.maximumFileSize else {
+                throw Issue("请选择不超过 4 MB 的普通密钥 JSON 文件。")
+            }
+            var rawData = try reader.read(upToCount: Self.maximumFileSize + 1) ?? Data()
             defer {
                 rawData.withUnsafeMutableBytes { buf in
                     if let base = buf.baseAddress { recovery_zero_bytes(base, buf.count) }
                 }
             }
+            guard rawData.count <= Self.maximumFileSize else { throw Issue("密钥 JSON 超过 4 MB。") }
             let items: [String: KeyEntry]
             do {
                 items = try JSONDecoder().decode(KeyFile.self, from: rawData).keys
@@ -618,21 +632,7 @@ final class Keys {
         }
     }
 
-    private init(entries: [String: SecretBytes]) {
-        self.entries = entries
-    }
-
-    var isEmpty: Bool { entries.isEmpty }
-
-    func clone() -> Keys {
-        var copied: [String: SecretBytes] = [:]
-        for (k, v) in entries {
-            copied[k] = SecretBytes(copying: v)
-        }
-        return Keys(entries: copied)
-    }
-
-    func key(for url: URL) throws -> SecretBytes? {
+    private func matchingRule(for url: URL) throws -> (key: String, value: SecretBytes)? {
         let path = url.standardizedFileURL.path
         let matches = entries.filter { path.hasSuffix("/" + $0.key) }
         if matches.count > 1 {
@@ -641,7 +641,11 @@ final class Keys {
                 code: "key_rule_conflict"
             )
         }
-        return matches.first?.value
+        return matches.first
+    }
+
+    func key(for url: URL) throws -> SecretBytes? {
+        try matchingRule(for: url)?.value
     }
 
     func wipe() {
@@ -654,6 +658,25 @@ final class Keys {
     deinit {
         wipe()
     }
+}
+
+#if CHAT_RECOVERY_TEST_HOOKS
+func verifyKeyLifecycle(file: URL, database: URL) throws -> Bool {
+    let keys = try Keys(file: file)
+    guard let key = try keys.key(for: database), !key.isWiped else { return false }
+    keys.wipe()
+    guard key.isWiped, try keys.key(for: database) == nil else { return false }
+
+    func keyAfterScope() throws -> SecretBytes? {
+        let scopedKeys = try Keys(file: file)
+        return try scopedKeys.key(for: database)
+    }
+    return try keyAfterScope()?.isWiped == true
+}
+#endif
+
+func isDemoMessageDirectory(_ dir: URL) -> Bool {
+    (try? isRegularNoFollow(dir.appendingPathComponent(".wechat-recovery-demo"))) == true
 }
 
 private func word(_ data: Data, _ i: Int, big: Bool = true) -> UInt32 {
@@ -686,7 +709,7 @@ private func walValidationIssue() -> Issue {
     Issue("写入日志损坏、尚未提交或无法核对配对。请使用同一次完整备份的主库和日志，或重新取得已合并日志的备份。", code: "invalid_wal")
 }
 
-// Validate the entire log before replaying committed pages onto the private copy.
+// Validate this generation before replaying committed pages onto the private copy.
 private func mergeLog(into main: URL, wal: URL, shm: URL, pair: URL) throws {
     let log = try FileHandle(forReadingFrom: wal)
     defer { try? log.close() }
@@ -696,19 +719,41 @@ private func mergeLog(into main: URL, wal: URL, shm: URL, pair: URL) throws {
     let magic = word(header, 0), pg = Int(word(header, 8)), big = magic == 0x377f0683
     guard [0x377f0682, 0x377f0683].contains(magic), word(header, 4) == 3007000,
           (512...65536).contains(pg), pg.nonzeroBitCount == 1 else { throw error }
+    let store = try FileHandle(forUpdating: main)
+    defer { try? store.close() }
+    let size = try store.seekToEnd()
+    guard size > 0, size % UInt64(pg) == 0 else { throw error }
+    try store.seek(toOffset: 0)
+    guard let mainHeader = try store.read(upToCount: 100), mainHeader.count == 100 else { throw error }
+    let plain = mainHeader.starts(with: sqliteHeader)
+    let encodedPageSize = Int(mainHeader[16]) * 256 + Int(mainHeader[17])
+    guard pg == (plain ? (encodedPageSize == 1 ? 65536 : encodedPageSize) : supportedPageSize) else { throw error }
     var sum = WALSum()
     sum.add(header, length: 24, big: big)
     guard sum.a == word(header, 24), sum.b == word(header, 28) else { throw error }
     var pending: [UInt32: UInt64] = [:], committed: [UInt32: UInt64] = [:]
     var pages: UInt32 = 0, frame: UInt32 = 0, last: UInt32 = 0
+    var needsTailConfirmation = false
     while let fh = try log.read(upToCount: 24), !fh.isEmpty {
-        guard fh.count == 24, fh[8..<16] == header[16..<24] else { throw error }
+        guard fh.count == 24 else { throw error }
         let offset = try log.offset()
-        guard let page = try log.read(upToCount: pg), page.count == pg else { throw error }
+        let page = try log.read(upToCount: pg) ?? Data()
+        let complete = page.count == pg
+        let storedSum = WALSum(a: word(fh, 16), b: word(fh, 20))
+        var next = sum
+        if complete {
+            next.add(fh, length: 8, big: big)
+            next.add(page, length: pg, big: big)
+        }
+        if fh[8..<16] != header[16..<24] {
+            // Frame salts are outside the checksum. A matching result is evidence of a damaged current frame.
+            guard !complete || next != storedSum else { throw error }
+            needsTailConfirmation = true
+            break
+        }
         let n = word(fh, 0), commit = word(fh, 4)
-        sum.add(fh, length: 8, big: big)
-        sum.add(page, length: pg, big: big)
-        guard n > 0, frame < UInt32.max, sum.a == word(fh, 16), sum.b == word(fh, 20) else { throw error }
+        guard complete, n > 0, frame < UInt32.max, next == storedSum else { throw error }
+        sum = next
         frame += 1
         pending[n] = offset
         if commit > 0 {
@@ -721,35 +766,45 @@ private func mergeLog(into main: URL, wal: URL, shm: URL, pair: URL) throws {
             last = frame
         }
     }
-    guard last > 0, last == frame else { throw error }
+    guard last == frame else {
+        let message = isWeChatRunning()
+            ? "写入日志里还有未提交的记录。检测到微信正在运行，请先彻底退出微信（⌘Q）后再重试。"
+            : "写入日志里还有未提交的记录。请重新取得完整备份后再试。"
+        throw Issue(message, code: "wal_uncommitted")
+    }
     if files.fileExists(atPath: shm.path) {
         let handle = try FileHandle(forReadingFrom: shm)
         defer { try? handle.close() }
         let s = try handle.read(upToCount: 96) ?? Data()
         guard s.count == 96, s.prefix(48).elementsEqual(s[48..<96]), s[12] == 1,
               s[32..<40] == header[16..<24], word(s, 0, big: false) == 3007000,
-              word(s, 16, big: false) == last, word(s, 20, big: false) == pages else { throw error }
+              word(s, 16, big: false) == last else { throw error }
         var check = WALSum()
         check.add(s, length: 40, big: false)
         guard check.a == word(s, 40, big: false), check.b == word(s, 44, big: false) else { throw error }
+        if last > 0 {
+            let indexedSize = Int(s[14]) + Int(s[15]) * 256
+            guard s[13] == (big ? 1 : 0), (indexedSize == 1 ? 65536 : indexedSize) == pg,
+                  word(s, 20, big: false) == pages, word(s, 24, big: false) == sum.a,
+                  word(s, 28, big: false) == sum.b else { throw error }
+        }
+    } else if needsTailConfirmation {
+        throw Issue("写入日志出现无法确认的旧尾。请取得同一次备份的索引（-shm），或重新取得日志已并入主库的完整备份。",
+                    code: "wal_tail_unconfirmed")
+    } else if last == 0 {
+        throw error
     }
-    guard let stamp = try? Stamp(pair), stamp.size <= 4096,
-          let proof = try? JSONDecoder().decode(WALPair.self, from: Data(contentsOf: pair)),
-          try sha256Hex(of: main) == proof.databaseSha256,
-          try sha256Hex(of: wal) == proof.walSha256 else { throw error }
-    let store = try FileHandle(forUpdating: main)
-    defer { try? store.close() }
-    let size = try store.seekToEnd()
-    guard size > 0, size % UInt64(pg) == 0 else { throw error }
+    if let stamp = try Stamp(pair) {
+        guard stamp.size <= 4096,
+              let proof = try? JSONDecoder().decode(WALPair.self, from: Data(contentsOf: pair)),
+              try sha256Hex(of: main) == proof.databaseSha256,
+              try sha256Hex(of: wal) == proof.walSha256 else { throw error }
+    }
+    guard last > 0 else { return }
     let old = size / UInt64(pg)
     if UInt64(pages) > old {
         guard UInt64(pages) - old == UInt64(committed.keys.filter { UInt64($0) > old }.count) else { throw error }
     }
-    try store.seek(toOffset: 0)
-    guard let mainHeader = try store.read(upToCount: 100), mainHeader.count == 100 else { throw error }
-    let plain = mainHeader.starts(with: sqliteHeader)
-    let encodedPageSize = Int(mainHeader[16]) * 256 + Int(mainHeader[17])
-    guard pg == (plain ? (encodedPageSize == 1 ? 65536 : encodedPageSize) : supportedPageSize) else { throw error }
     if let offset = committed[1] {
         try log.seek(toOffset: offset)
         guard let firstPage = try log.read(upToCount: pg), firstPage.count == pg,
@@ -992,7 +1047,7 @@ final class SessionSpace {
     let folder: URL
     private let lease: Int32
     private init() throws {
-        let base = files.temporaryDirectory.appendingPathComponent("wechat-chat-recovery-work", isDirectory: true)
+        let base = files.temporaryDirectory.appendingPathComponent("wechat-chat-recovery-cli-work", isDirectory: true)
         try ensurePrivateDirectory(base)
         for old in try files.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) where UUID(uuidString: old.lastPathComponent) != nil {
             guard (try? isDirectoryNoFollow(old)) == true else { continue }
@@ -1031,7 +1086,7 @@ final class WorkCopy {
     deinit { try? files.removeItem(at: folder) }
 
     func prepareDetailed(_ inputs: [URL], keys: Keys) throws -> [PreparedShard] {
-        let sides = ["", "-wal", "-shm", "-journal"]
+        let sides = ["", "-wal", "-shm", "-journal", "-wal-pair.json"]
         func stamps() throws -> [[Stamp?]] {
             try inputs.map { db in try sides.map { try Stamp(URL(fileURLWithPath: db.path + $0)) } }
         }
@@ -1046,6 +1101,18 @@ final class WorkCopy {
                 try files.copyItem(at: original, to: db)
                 try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: db.path)
             }
+            let fh = try FileHandle(forReadingFrom: db)
+            let head = try fh.read(upToCount: 16)
+            try fh.close()
+            let key: SecretBytes?
+            if head == sqliteHeader {
+                key = nil
+            } else {
+                guard let matchingKey = try keys.key(for: original) else {
+                    throw Issue("「\(original.lastPathComponent)」已加密。请用 --keys 或对应的 --source-keys / --target-keys 参数提供匹配的 JSON 密钥文件。", code: "missing_database_key")
+                }
+                key = matchingKey
+            }
             if (before[index][1]?.size ?? 0) > 0 {
                 let wal = db.appendingPathExtension("wal-copy"), shm = db.appendingPathExtension("shm-copy")
                 try wrapFileOperation(original.lastPathComponent) {
@@ -1057,15 +1124,9 @@ final class WorkCopy {
                 try? files.removeItem(at: wal)
                 try? files.removeItem(at: shm)
             }
-            let fh = try FileHandle(forReadingFrom: db)
-            let head = try fh.read(upToCount: 16)
-            try fh.close()
-            if head == sqliteHeader {
+            guard let key else {
                 ready.append(PreparedShard(original: original, mergedCopy: db, readableURL: db, encrypted: false))
                 continue
-            }
-            guard let key = try keys.key(for: original) else {
-                throw Issue("「\(original.lastPathComponent)」已加密。请为对应账号选择匹配的密钥文件，再重新读取。")
             }
             let plain = db.appendingPathExtension("readable")
             try decodeEncryptedDB(db, output: plain, key: key, displayName: original.lastPathComponent)

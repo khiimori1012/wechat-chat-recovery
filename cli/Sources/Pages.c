@@ -1,6 +1,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "Pages.h"
 #include <CommonCrypto/CommonCrypto.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <Security/SecRandom.h>
 #include <libproc.h>
 #include <stdlib.h>
@@ -23,9 +24,8 @@ int recovery_mac_key(const uint8_t *key, const uint8_t *salt, uint8_t *out) {
     return ok;
 }
 
-int recovery_decode_page(const uint8_t *page, uint32_t number, const uint8_t *key,
-                         const uint8_t *mac_key, uint8_t *out) {
-    if (!page || !key || !mac_key || !out || number == 0) return 0;
+int recovery_verify_page(const uint8_t *page, uint32_t number, const uint8_t *mac_key) {
+    if (!page || !mac_key || number == 0) return 0;
     size_t start = number == 1 ? 16 : 0;
     uint8_t tag[CC_SHA512_DIGEST_LENGTH];
     uint8_t index[4] = {
@@ -43,7 +43,13 @@ int recovery_decode_page(const uint8_t *page, uint32_t number, const uint8_t *ke
     for (size_t i = 0; i < sizeof tag; i++) diff |= tag[i] ^ page[4032 + i];
     recovery_zero_bytes(tag, sizeof tag);
     recovery_zero_bytes(&ctx, sizeof ctx);
-    if (diff) return 0;
+    return diff == 0;
+}
+
+int recovery_decode_page(const uint8_t *page, uint32_t number, const uint8_t *key,
+                         const uint8_t *mac_key, uint8_t *out) {
+    if (!key || !out || !recovery_verify_page(page, number, mac_key)) return 0;
+    size_t start = number == 1 ? 16 : 0;
     size_t produced = 0;
     size_t length = 4016 - start;
     if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key, 32, page + 4016, page + start,
@@ -137,6 +143,23 @@ int recovery_is_legacy_sqlcipher3_page(const uint8_t *data, size_t len, const ui
     return matched;
 }
 
+static int has_wechat_bundle_identifier(const char *path) {
+    const char *bundle_end = strstr(path, ".app/Contents/MacOS/");
+    if (!bundle_end) return 0;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, (const UInt8 *)path, bundle_end - path + 4, true);
+    if (!url) return 0;
+    CFDictionaryRef info = CFBundleCopyInfoDictionaryForURL(url);
+    CFRelease(url);
+    if (!info) return 0;
+    CFStringRef identifier = CFDictionaryGetValue(info, kCFBundleIdentifierKey);
+    int matches = identifier && CFGetTypeID(identifier) == CFStringGetTypeID() &&
+        (CFEqual(identifier, CFSTR("com.tencent.xinWeChat")) ||
+         CFStringHasPrefix(identifier, CFSTR("com.tencent.xinWeChat.")));
+    CFRelease(info);
+    return matches;
+}
+
 int recovery_wechat_process_running(void) {
     int byte_count = proc_listallpids(NULL, 0);
     if (byte_count <= 0) return 0;
@@ -164,7 +187,7 @@ int recovery_wechat_process_running(void) {
         const char *base = slash ? slash + 1 : pathbuf;
         if (strcmp(base, "WeChat") == 0 ||
             strcmp(base, "WeChatAppEx") == 0 ||
-            strcmp(base, "WeChatHelper") == 0) {
+            strcmp(base, "WeChatHelper") == 0 || has_wechat_bundle_identifier(pathbuf)) {
             found = 1;
             break;
         }

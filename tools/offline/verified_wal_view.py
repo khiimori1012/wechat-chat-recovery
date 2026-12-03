@@ -1,4 +1,4 @@
-"""Build a read-only analysis view from an already verified local DB/WAL pair."""
+"""Validate a local database and its WAL, then make a standalone analysis copy."""
 from pathlib import Path
 import hashlib
 import hmac
@@ -19,6 +19,8 @@ WAL_VERSION = 3007000
 SQLITE_HEADER = b"SQLite format 3\0"
 INVALID_WAL = ("写入日志损坏、尚未提交或无法核对配对。"
                "请使用同一次完整备份的主库和日志，或重新取得已合并日志的备份。")
+UNCONFIRMED_TAIL = ("写入日志出现无法确认的旧尾。请取得同一次备份的索引（-shm），"
+                    "或重新取得日志已并入主库的完整备份。")
 
 
 def checksum(data, endian, seed=(0, 0)):
@@ -43,14 +45,23 @@ def read_committed_pages(wal):
     db_size = last_commit = valid = 0
     staged, committed = {}, {}
     offset = 32
-    while offset + FRAME_SIZE <= len(wal):
+    tail = 'complete'
+    while offset < len(wal):
         header = wal[offset:offset + 24]
-        if header[8:16] != salt:
+        if len(header) != 24:
             raise ValueError(INVALID_WAL)
-        number, commit_pages = struct.unpack_from('>2I', header)
         page = wal[offset + 24:offset + FRAME_SIZE]
-        following = checksum(page, endian, checksum(header[:8], endian, running))
-        if not number or following != struct.unpack_from('>2I', header, 16):
+        saved = struct.unpack_from('>2I', header, 16)
+        following = (checksum(page, endian, checksum(header[:8], endian, running))
+                     if len(page) == PAGE_SIZE else None)
+        if header[8:16] != salt:
+            # Frame salts are not part of the checksum. An exact match means the current frame is damaged.
+            if following == saved:
+                raise ValueError(INVALID_WAL)
+            tail = 'different salt'
+            break
+        number, commit_pages = struct.unpack_from('>2I', header)
+        if not number or following != saved:
             raise ValueError(INVALID_WAL)
         running = following
         offset += FRAME_SIZE
@@ -61,10 +72,10 @@ def read_committed_pages(wal):
             committed = {n: data for n, data in committed.items() if n <= commit_pages}
             staged.clear()
             last_commit, db_size = valid, commit_pages
-    if offset != len(wal) or not last_commit or last_commit != valid:
-        raise ValueError(INVALID_WAL)
+    if last_commit != valid:
+        raise ValueError("写入日志里还有未提交的记录。若微信仍在运行，请先彻底退出微信（⌘Q）后再试。")
     return committed, {'valid_frames': valid, 'last_committed_frame': last_commit,
-                       'committed_db_pages': db_size, 'tail': 'complete'}
+                       'committed_db_pages': db_size, 'tail': tail}
 
 
 def check_saved_index(shm_file, wal, summary):
@@ -84,15 +95,25 @@ def check_saved_index(shm_file, wal, summary):
         raise ValueError(INVALID_WAL)
     if checksum(first[:40], '<') != struct.unpack_from('<2I', first, 40):
         raise ValueError(INVALID_WAL)
-    frame, pages = struct.unpack_from('<2I', first, 16)
+    frame, pages, crc_a, crc_b = struct.unpack_from('<4I', first, 16)
     if frame != summary['last_committed_frame'] or (frame and pages != summary['committed_db_pages']):
         raise ValueError(INVALID_WAL)
+    if frame:
+        last_header_at = 32 + (frame - 1) * FRAME_SIZE
+        if (first[13] != (wal[3] == 0x83)
+                or struct.unpack_from('<H', first, 14)[0] != PAGE_SIZE
+                or (crc_a, crc_b) != struct.unpack_from('>2I', wal, last_header_at + 16)):
+            raise ValueError(INVALID_WAL)
     return 'matches'
 
 
 def load_pair_proof(wal_path, wal):
     pair = wal_path.with_name(wal_path.name + '-pair.json')
-    if pair.is_symlink() or not pair.is_file():
+    if pair.is_symlink():
+        raise ValueError(INVALID_WAL)
+    if not pair.exists():
+        return None
+    if not pair.is_file():
         raise ValueError(INVALID_WAL)
     try:
         with pair.open('rb') as stream:
@@ -123,9 +144,15 @@ def view(database, output):
     wal = wal_path.read_bytes()
     pages, summary = read_committed_pages(wal)
     summary['saved_index'] = check_saved_index(shm_path, wal, summary)
+    if summary['tail'] == 'different salt':
+        if summary['saved_index'] != 'matches':
+            raise ValueError(UNCONFIRMED_TAIL)
+        summary['tail'] = 'older generation'
+    elif summary['saved_index'] == 'absent' and summary['last_committed_frame'] == 0:
+        raise ValueError(INVALID_WAL)
     expected_main = load_pair_proof(wal_path, wal)
 
-    final_size = summary['committed_db_pages'] * PAGE_SIZE
+    final_size = summary['committed_db_pages'] * PAGE_SIZE if summary['last_committed_frame'] else size
     with source.open('rb') as main:
         header = main.read(100)
         plain = header.startswith(SQLITE_HEADER)
@@ -140,7 +167,7 @@ def view(database, output):
                 current, = struct.unpack_from('>I', first, 24)
                 if header[16:24] != first[16:24] or (current - previous) & 0xffffffff > 0x7fffffff:
                     raise ValueError(INVALID_WAL)
-        growth = summary['committed_db_pages'] - size // PAGE_SIZE
+        growth = (final_size - size) // PAGE_SIZE
         if growth > 0 and growth != sum(n > size // PAGE_SIZE for n in pages):
             raise ValueError(INVALID_WAL)
 
@@ -153,7 +180,7 @@ def view(database, output):
             for chunk in iter(lambda: main.read(1024 * 1024), b''):
                 digest.update(chunk)
                 dest.write(chunk)
-            if dest.tell() != size or digest.hexdigest() != expected_main:
+            if dest.tell() != size or (expected_main is not None and digest.hexdigest() != expected_main):
                 raise ValueError(INVALID_WAL)
             changed = 0
             for number, page in pages.items():
@@ -176,11 +203,8 @@ def view(database, output):
                     raise ValueError(INVALID_WAL) from None
                 finally:
                     db.close()
-            if changed or final_size != size:
-                os.fsync(dest.fileno())
-                os.link(dest.name, destination)
+            os.fsync(dest.fileno())
+            os.link(dest.name, destination)
     summary['overlay_pages'] = changed
     summary['changed_file_size'] = final_size != size
-    if not changed and final_size == size:
-        return database, summary
     return output, summary

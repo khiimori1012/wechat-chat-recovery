@@ -1,5 +1,4 @@
-import AppKit
-import SwiftUI
+import Foundation
 
 private func writeJSON<T: Encodable>(_ value: T) throws {
     let encoder = JSONEncoder()
@@ -63,9 +62,8 @@ func compareCommand(_ args: [String]) throws {
     let b = try readAccount(args[1], keyFile: flags["--target-keys"])
     let p = try resolvePair(source: a, target: b, peerFlag: flags["--peer"], targetPeerFlag: flags["--target-peer"])
     let report = try compare(a, b, pair: p)
-    let demo = Bundle.main.resourceURL?.appendingPathComponent("Demo").resolvingSymlinksInPath().path
-    let sample = demo.map { a.location.root.path.hasPrefix($0 + "/") && b.location.root.path.hasPrefix($0 + "/") } ?? false
-    FileHandle.standardOutput.write(try summaryData(report, sample: sample) + Data([10]))
+    let sample = isDemoMessageDirectory(a.location.messageDir) || isDemoMessageDirectory(b.location.messageDir)
+    try writeJSON(Summary(sample: sample, counts: report.counts))
 }
 
 func buildCopyCommand(_ args: [String]) throws {
@@ -81,11 +79,9 @@ func buildCopyCommand(_ args: [String]) throws {
         flags[args[n]] = args[n + 1]; n += 2
     }
     let sourceKeys = try flags["--source-keys"].map { try Keys(file: URL(fileURLWithPath: $0)) } ?? Keys()
+    defer { sourceKeys.wipe() }
     let targetKeys = try flags["--target-keys"].map { try Keys(file: URL(fileURLWithPath: $0)) } ?? Keys()
-    defer {
-        sourceKeys.wipe()
-        targetKeys.wipe()
-    }
+    defer { targetKeys.wipe() }
     let a = try readAccount(args[0], keys: sourceKeys)
     let b = try readAccount(args[1], keys: targetKeys)
     let p = try resolvePair(source: a, target: b, peerFlag: flags["--peer"], targetPeerFlag: flags["--target-peer"])
@@ -147,55 +143,6 @@ func listBackupsCommand(_ args: [String]) throws {
     try writeJSON(result)
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: NSWindow?
-    let desk = Desk()
-    let args: [String]
-    init(_ args: [String]) { self.args = args }
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let main = NSMenu()
-        let appItem = NSMenuItem(); main.addItem(appItem)
-        let app = NSMenu()
-        app.addItem(withTitle: "关于微信聊天恢复助手", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(.separator())
-        app.addItem(withTitle: "退出微信聊天恢复助手", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = app
-        let fileItem = NSMenuItem(); main.addItem(fileItem)
-        let file = NSMenu(title: "文件")
-        file.addItem(withTitle: "打开备份文件夹…", action: #selector(pick), keyEquivalent: "o").target = self
-        file.addItem(withTitle: "保存核对摘要…", action: #selector(save), keyEquivalent: "s").target = self
-        file.addItem(withTitle: "历史备份与回退", action: #selector(openBackups), keyEquivalent: "b").target = self
-        file.addItem(.separator())
-        file.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        fileItem.submenu = file
-        let editItem = NSMenuItem(); main.addItem(editItem)
-        let edit = NSMenu(title: "编辑")
-        for (name, action, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
-            edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
-        }
-        editItem.submenu = edit; NSApp.mainMenu = main
-        let view = NSHostingView(rootView: DeskWindow(desk: desk))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 790),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        self.window = window
-        window.title = "微信聊天恢复助手"; window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true; window.isMovableByWindowBackground = false
-        window.isReleasedWhenClosed = false; window.minSize = CGSize(width: 920, height: 640)
-        window.contentView = view
-        window.setContentSize(NSSize(width: 1080, height: 790)); window.center()
-        window.makeKeyAndOrderFront(nil)
-        desk.start(demoOnly: args.contains("--demo"))
-    }
-    func applicationWillTerminate(_ notification: Notification) {
-        desk.clearSecretsForExit()
-    }
-    @objc func pick() { desk.pickFolder(local: false) }
-    @objc func save() { desk.save() }
-    @objc func openBackups() { desk.openBackupsPanel() }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-}
-
 let cliStages: [String: String] = [
     "--compare": "read_only_comparison",
     "--list-chats": "chat_list",
@@ -208,16 +155,13 @@ let cliStages: [String: String] = [
 let args = Array(CommandLine.arguments.dropFirst())
 #if CHAT_RECOVERY_TEST_HOOKS
 if args.first == "--test-key-lifecycle", args.count == 3 {
-    do {
-        let cleared = try Desk.verifyKeyLifecycle(
-            keyFile: URL(fileURLWithPath: args[1]), database: URL(fileURLWithPath: args[2]))
-        try writeJSON(["cleared": cleared])
-        exit(cleared ? 0 : 2)
-    } catch {
-        exit(2)
-    }
+    let cleared = (try? verifyKeyLifecycle(file: URL(fileURLWithPath: args[1]),
+                                            database: URL(fileURLWithPath: args[2]))) ?? false
+    try writeJSON(["cleared": cleared])
+    exit(cleared ? 0 : 2)
 }
 #endif
+
 if let first = args.first, let stage = cliStages[first] {
     do {
         let rest = Array(args.dropFirst())
@@ -247,5 +191,24 @@ if let first = args.first, let stage = cliStages[first] {
     }
 }
 
-let app = NSApplication.shared, delegate = AppDelegate(args)
-app.setActivationPolicy(.regular); app.delegate = delegate; app.run()
+let usage = """
+用法
+  wechat-chat-recovery --list-chats 账号目录 [--keys 密钥文件]
+  wechat-chat-recovery --compare 来源目录 目标目录 [会话与密钥参数]
+  wechat-chat-recovery --build-copy 来源目录 目标目录 [会话与密钥参数] [--output 副本目录]
+  wechat-chat-recovery --apply 方案文件或副本目录 [--backup-root 备份根目录]
+  wechat-chat-recovery --rollback 备份编号或账本路径 [--backup-root 备份根目录] [--force-after-change]
+  wechat-chat-recovery --list-backups [--backup-root 备份根目录]
+
+会话与密钥参数
+  --peer 来源会话标识
+  --target-peer 目标会话标识（仅在无法识别账号归属时手动配对）
+  --source-keys 来源密钥文件
+  --target-keys 目标密钥文件
+"""
+if args == ["--help"] || args == ["-h"] {
+    print(usage)
+    exit(0)
+}
+FileHandle.standardError.write(Data((usage + "\n").utf8))
+exit(2)

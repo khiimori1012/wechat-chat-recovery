@@ -1,10 +1,12 @@
-"""Exercise the built app against freshly generated, fictional databases."""
+"""Exercise the built command against freshly generated, fictional databases."""
 import ctypes
+from contextlib import closing
 import fcntl
 import hashlib
 import hmac
 import json
 import os
+import platform
 from pathlib import Path
 import plistlib
 import shutil
@@ -18,14 +20,22 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
 import demo
+from build import audit_binary
 
-APP = Path(sys.argv.pop(1)).resolve()
-BINARY = APP / "Contents/MacOS/ChatRecovery"
+BINARY = Path(sys.argv.pop(1)).resolve()
 TEST_BINARY = None
+CLI_TEST_TEMP = None
 TABLE_SECOND = "Msg_" + hashlib.md5(demo.SECOND.encode()).hexdigest()
 TABLE_FIRST = "Msg_" + hashlib.md5(demo.FIRST.encode()).hexdigest()
 TABLE_FRIEND = "Msg_" + hashlib.md5(demo.FRIEND.encode()).hexdigest()
 SQLITE_HEADER = b"SQLite format 3\0"
+
+
+def setUpModule():
+    global CLI_TEST_TEMP
+    # Keep subprocess work copies separate from other command sessions.
+    CLI_TEST_TEMP = tempfile.TemporaryDirectory(prefix="wechat-chat-recovery-cli-tests-")
+    unittest.addModuleCleanup(CLI_TEST_TEMP.cleanup)
 
 
 def encode_varint(value):
@@ -168,6 +178,25 @@ def record_wal_pair(db):
     return pair
 
 
+def update_wal_index(db, wal, frame_count=None):
+    index_path = Path(str(db) + "-shm")
+    index = bytearray(index_path.read_bytes())
+    head = bytearray(index[:48])
+    if frame_count is None:
+        frame_count = (len(wal) - 32) // (4096 + 24)
+    if frame_count:
+        pos = 32 + (frame_count - 1) * (4096 + 24)
+        pages, = struct.unpack_from(">I", wal, pos + 4)
+        checksum = struct.unpack_from(">2I", wal, pos + 16)
+    else:
+        pages, checksum = 0, (0, 0)
+    struct.pack_into("<4I", head, 16, frame_count, pages, *checksum)
+    head[32:40] = wal[16:24]
+    struct.pack_into("<2I", head, 40, *wal_checksum(head[:40], False))
+    index[:96] = head * 2
+    index_path.write_bytes(index)
+
+
 def test_binary():
     global TEST_BINARY
     if TEST_BINARY is None:
@@ -180,12 +209,12 @@ def test_binary():
         )
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
-        TEST_BINARY = Path(temp.name) / APP.name / "Contents/MacOS/ChatRecovery"
+        TEST_BINARY = Path(temp.name) / "wechat-chat-recovery"
     return TEST_BINARY
 
 
 def run_cli(args, expect_ok=True, env_extra=None, *, use_test_build=None):
-    env = os.environ.copy()
+    env = dict(os.environ, TMPDIR=CLI_TEST_TEMP.name)
     for name in ("WECHAT_RECOVERY_TEST_WECHAT_RUNNING", "WECHAT_RECOVERY_TEST_FAIL_STEP"):
         env.pop(name, None)
     # Write tests use the same code in the isolated build, independent of the host WeChat process.
@@ -218,7 +247,7 @@ def run_cli(args, expect_ok=True, env_extra=None, *, use_test_build=None):
     return json.loads(payload)
 
 
-def create_rich_pair(root, reserve_80=False, add_target_wal_msg=True, target_variant=0):
+def create_rich_pair(root, reserve_80=False, add_target_wal_msg=True, target_variant=0, second_commit=False):
     """Build two rich WeChat-4-shaped accounts with different Name2Id (>128), AUTOINCREMENT,
     packed_info_data, extra non-target tables, and optional active target WAL message."""
     src_root = root / (demo.FIRST + "_0001")
@@ -336,6 +365,13 @@ def create_rich_pair(root, reserve_80=False, add_target_wal_msg=True, target_var
                 ),
             )
             conn.commit()
+            if second_commit:
+                conn.execute(
+                    f"INSERT INTO {TABLE_FIRST}(server_id,create_time,local_type,sort_seq,real_sender_id,"
+                    "server_seq,status,message_content) VALUES(889,?,1,?,?,9889,2,'虚构的第二次提交')",
+                    (demo.START + 660, (demo.START + 660) * 1000, dst_second_id),
+                )
+                conn.commit()
             wal_path = Path(str(dst_db) + "-wal")
             shm_path = Path(str(dst_db) + "-shm")
             assert wal_path.exists() and wal_path.stat().st_size > 0
@@ -373,7 +409,7 @@ class PreviewTests(unittest.TestCase):
         self.a, self.b = sorted(self.root.iterdir())
         self.shard = self.a / "db_storage/message/message_0.db"
 
-    def run_app(self, a=None, b=None, flags=(), success=True):
+    def run_compare(self, a=None, b=None, flags=(), success=True):
         return run_cli(["--compare", a or self.a, b or self.b, *flags], expect_ok=success)
 
     def test_reciprocal_duplicate_nicknames_and_repeat(self):
@@ -381,9 +417,9 @@ class PreviewTests(unittest.TestCase):
             return {str(p.relative_to(self.root)): sha256_file(p)
                     for p in self.root.rglob("*") if p.is_file()}
         before = hashes()
-        data = self.run_app()
+        data = self.run_compare()
         self.assertEqual(data["counts"], dict(sourceTotal=12, targetTotal=6, missing=5, present=5, review=2))
-        self.assertEqual(self.run_app(), data)
+        self.assertEqual(self.run_compare(), data)
         self.assertEqual(hashes(), before)
         self.assertFalse(data["writtenToWeChat"])
         self.assertFalse(data["attachmentOriginalsChecked"])
@@ -399,35 +435,35 @@ class PreviewTests(unittest.TestCase):
     def test_manual_selection_requires_a_shared_message(self):
         with sqlite3.connect(self.shard) as db:
             db.execute(f"INSERT INTO {TABLE_FRIEND} VALUES(NULL,957,1742220000,1,2,'虚构的身份冲突')")
-        self.run_app(success=False)
-        data = self.run_app(flags=("--peer", demo.SECOND, "--target-peer", demo.FIRST))
+        self.run_compare(success=False)
+        data = self.run_compare(flags=("--peer", demo.SECOND, "--target-peer", demo.FIRST))
         self.assertEqual(data["counts"]["present"], 5)
-        self.run_app(flags=("--peer", demo.FRIEND, "--target-peer", demo.FIRST), success=False)
+        self.run_compare(flags=("--peer", demo.FRIEND, "--target-peer", demo.FIRST), success=False)
         with sqlite3.connect(self.shard) as db:
             db.execute(f"UPDATE {TABLE_SECOND} SET message_content='无相同内容' WHERE local_type=1")
-        self.run_app(flags=("--peer", demo.SECOND, "--target-peer", demo.FIRST), success=False)
+        self.run_compare(flags=("--peer", demo.SECOND, "--target-peer", demo.FIRST), success=False)
 
     def test_swapping_accounts(self):
-        self.assertEqual(self.run_app(self.b, self.a)["counts"],
+        self.assertEqual(self.run_compare(self.b, self.a)["counts"],
                          dict(sourceTotal=6, targetTotal=12, missing=0, present=5, review=1))
 
     def test_same_account_selects_chat_explicitly(self):
         newer = self.root / "newer" / self.a.name
         shutil.copytree(self.a, newer)
-        self.run_app(self.a, newer, success=False)
-        data = self.run_app(self.a, newer, ("--peer", demo.FRIEND))
+        self.run_compare(self.a, newer, success=False)
+        data = self.run_compare(self.a, newer, ("--peer", demo.FRIEND))
         self.assertEqual(data["counts"]["sourceTotal"], 2)
         self.assertEqual(data["counts"]["present"], 2)
-        self.run_app(self.a, newer, ("--peer", "does-not-exist"), success=False)
+        self.run_compare(self.a, newer, ("--peer", "does-not-exist"), success=False)
 
     def test_same_input_is_rejected(self):
-        self.run_app(self.a, self.a, success=False)
+        self.run_compare(self.a, self.a, success=False)
 
     def test_unknown_chat_in_target(self):
         path = self.b / "db_storage/message/message_0.db"
         with sqlite3.connect(path) as db:
             db.execute(f"DROP TABLE {TABLE_FIRST}")
-        counts = self.run_app()["counts"]
+        counts = self.run_compare()["counts"]
         self.assertEqual(counts["targetTotal"], 0)
         self.assertEqual(counts["review"], 1)
 
@@ -435,7 +471,7 @@ class PreviewTests(unittest.TestCase):
         with sqlite3.connect(self.shard) as db:
             db.execute(f"UPDATE {TABLE_SECOND} SET server_id=0 WHERE server_id=101")
             db.execute(f"UPDATE {TABLE_SECOND} SET server_id=104 WHERE server_id=103")
-        self.assertEqual(self.run_app()["counts"]["review"], 5)
+        self.assertEqual(self.run_compare()["counts"]["review"], 5)
 
     def test_committed_sqlite_log_is_used_and_preserved(self):
         db = sqlite3.connect(self.shard)
@@ -445,22 +481,21 @@ class PreviewTests(unittest.TestCase):
             db.execute(f"UPDATE {TABLE_SECOND} SET message_content='一条虚构修改' WHERE server_id=101")
             db.commit()
             sidecars = [self.shard, Path(str(self.shard) + "-wal"), Path(str(self.shard) + "-shm")]
-            record_wal_pair(self.shard)
             before = [p.read_bytes() for p in sidecars]
-            self.assertEqual(self.run_app()["counts"]["review"], 3)
+            self.assertEqual(self.run_compare()["counts"]["review"], 3)
             self.assertEqual([p.read_bytes() for p in sidecars], before)
         finally:
             db.close()
 
     def test_corrupt_log_and_wrong_format(self):
         Path(str(self.shard) + "-wal").write_bytes(b"invalid" * 8)
-        self.run_app(success=False)
+        self.run_compare(success=False)
         wrong = self.root / "phone"
         wrong.mkdir()
         (wrong / "ChatPackage").write_bytes(b"RMFH")
-        self.run_app(wrong, self.b, success=False)
+        self.run_compare(wrong, self.b, success=False)
 
-    def test_wal_rejects_incomplete_or_unpaired_logs(self):
+    def test_wal_rejects_corruption_and_wrong_pair_record(self):
         target = create_rich_pair(self.root / "snapshot")
         other = create_rich_pair(self.root / "other", target_variant=1)
         db = target["dst_db"]
@@ -483,11 +518,9 @@ class PreviewTests(unittest.TestCase):
             self.assertFalse((out / "plan.json").exists())
             self.assertEqual(db.read_bytes(), original_db)
 
-        pair.unlink()
-        reject("missing-proof")
         wal.write_bytes(other_wal.read_bytes())
         shm.write_bytes(other_shm.read_bytes())
-        reject("mixed-log")
+        reject("stale-pair")
         pair.write_bytes(other_proof.read_bytes())
         reject("mixed-snapshot")
 
@@ -515,6 +548,145 @@ class PreviewTests(unittest.TestCase):
         shm.write_bytes(other_shm.read_bytes())
         reject("wrong-shm")
 
+    def test_checkpoint_tail_and_empty_generation_without_pair_record(self):
+        fx = create_rich_pair(self.root / "checkpoint")
+        db = fx["dst_db"]
+        wal = Path(str(db) + "-wal")
+        Path(str(wal) + "-pair.json").unlink()
+        original = wal.read_bytes()
+        # SQLite may trim the stale generation to a byte offset inside its last frame.
+        old_frame = bytearray(original[32:32 + 24 + 1200])
+        salt, = struct.unpack_from(">I", original, 16)
+        struct.pack_into(">I", old_frame, 8, (salt - 1) & 0xffffffff)
+        args = ["--compare", fx["src_root"], fx["dst_root"]]
+        wal.write_bytes(original + old_frame)
+        self.assertEqual(run_cli(args)["counts"]["targetTotal"], 3)
+        self.assertEqual(wal.read_bytes(), original + old_frame)
+        shm = Path(str(db) + "-shm")
+        index = shm.read_bytes()
+        shm.unlink()
+        error = run_cli(args, expect_ok=False)
+        self.assertIn("旧尾", error["error"])
+        shm.write_bytes(index)
+
+        reset = bytearray(original)
+        struct.pack_into(">I", reset, 16, (salt + 1) & 0xffffffff)
+        struct.pack_into(">2I", reset, 24, *wal_checksum(reset[:24], reset[3] == 0x83))
+        wal.write_bytes(reset)
+        update_wal_index(db, reset, frame_count=0)
+        self.assertEqual(run_cli(args)["counts"]["targetTotal"], 2)
+        self.assertEqual(wal.read_bytes(), reset)
+        wal.write_bytes(reset[:32])
+        shm.unlink()
+        self.assertEqual(run_cli(args, expect_ok=False)["code"], "invalid_wal")
+        shm.write_bytes(index)
+        update_wal_index(db, reset[:32], frame_count=0)
+        self.assertEqual(run_cli(args)["counts"]["targetTotal"], 2)
+
+    def test_salt_corruption_never_discards_a_committed_wal(self):
+        fixture = create_rich_pair(self.root / "two-commits", second_commit=True)
+        database = fixture["dst_db"]
+        wal = Path(str(database) + "-wal")
+        shm = Path(str(database) + "-shm")
+        index = shm.read_bytes()
+        Path(str(wal) + "-pair.json").unlink()
+        shm.unlink()
+        before = database.read_bytes()
+        original = wal.read_bytes()
+        frame_size = 24 + 4096
+        first_commit = next(offset for offset in range(32, len(original), frame_size)
+                            if struct.unpack_from(">I", original, offset + 4)[0])
+        after_commit = first_commit + frame_size
+        self.assertLess(after_commit, len(original))
+        accounts = [fixture["src_root"], fixture["dst_root"]]
+        self.assertEqual(run_cli(["--compare", *accounts])["counts"]["targetTotal"], 4)
+
+        for offset in (32, after_commit):
+            with self.subTest(frame_offset=offset):
+                damaged = bytearray(original)
+                damaged[offset + 12] ^= 1
+                wal.write_bytes(damaged)
+                output = self.root / f"rejected-{offset}"
+                error = run_cli(["--build-copy", *accounts, "--output", output], expect_ok=False)
+                self.assertEqual(error["code"], "invalid_wal")
+                self.assertFalse((output / "plan.json").exists())
+                self.assertEqual(database.read_bytes(), before)
+                self.assertEqual(wal.read_bytes(), damaged)
+
+        # Even an index corroborating the earlier commit must not excuse a current frame's damaged salt.
+        shm.write_bytes(index)
+        update_wal_index(database, wal.read_bytes(), frame_count=(after_commit - 32) // frame_size)
+        error = run_cli(["--compare", *accounts], expect_ok=False)
+        self.assertEqual(error["code"], "invalid_wal")
+
+    def test_native_sqlite_restart_keeps_new_commit(self):
+        with closing(sqlite3.connect(self.shard)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE native_fixture(body BLOB)")
+            db.executemany("INSERT INTO native_fixture VALUES(?)", [(bytes(3600),)] * 18)
+            db.commit()
+            busy, frames, backfilled = db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+            self.assertEqual(busy, 0)
+            self.assertGreater(frames, 1)
+            self.assertEqual(frames, backfilled)
+            db.execute(f"UPDATE {TABLE_SECOND} SET message_content='虚构的新一轮修改' WHERE server_id=101")
+            db.commit()
+            inputs = [self.shard, Path(str(self.shard) + "-wal"), Path(str(self.shard) + "-shm")]
+            hashes = [sha256_file(path) for path in inputs]
+            self.assertEqual(self.run_compare()["counts"]["review"], 3)
+            self.assertEqual([sha256_file(path) for path in inputs], hashes)
+
+    def test_encrypted_log_needs_a_key_first_and_rejects_foreign_pages(self):
+        fx = create_rich_pair(self.root / "encrypted-log", reserve_80=True)
+        db = fx["dst_db"]
+        wal = Path(str(db) + "-wal")
+        Path(str(wal) + "-pair.json").unlink()
+        base = db.read_bytes()
+        original_log = wal.read_bytes()
+        key, salt = bytes(range(32)), bytes(range(16))
+        encrypted = encrypt_db_bytes(base, key, salt)
+        db.write_bytes(encrypted)
+        wal.write_bytes(b"fictional broken log")
+        args = ["--compare", fx["src_root"], fx["dst_root"]]
+        missing = run_cli(args, expect_ok=False)
+        self.assertEqual(missing["code"], "missing_database_key")
+        self.assertIn("密钥", missing["error"])
+
+        foreign = encrypt_wal_bytes(original_log, key, bytes(range(20, 36)))
+        frame_size = 4096 + 24
+        frame = next(bytearray(foreign[pos:pos + frame_size])
+                     for pos in range(32, len(foreign), frame_size)
+                     if struct.unpack_from(">I", foreign, pos)[0] != 1)
+        struct.pack_into(">I", frame, 4, len(base) // 4096)
+        big = foreign[3] == 0x83
+        checksum = wal_checksum(frame[24:], big, wal_checksum(frame[:8], big, wal_checksum(foreign[:24], big)))
+        struct.pack_into(">2I", frame, 16, *checksum)
+        wal.write_bytes(foreign[:32] + frame)
+        update_wal_index(db, wal.read_bytes())
+        keys = self.root / "fictional-matching-key.json"
+        keys.write_text(json.dumps({"keys": {db.name: {"enc_key": key.hex()}}}))
+        output = self.root / "unsafe-copy"
+        rejected = run_cli(["--build-copy", *args[1:], "--target-keys", keys, "--output", output],
+                           expect_ok=False)
+        self.assertEqual(rejected["code"], "decrypt_failed")
+        self.assertFalse((output / "plan.json").exists())
+        self.assertEqual(db.read_bytes(), encrypted)
+
+    def test_wechat_running_hint_for_uncommitted_log(self):
+        fx = create_rich_pair(self.root / "open-wechat")
+        wal = Path(str(fx["dst_db"]) + "-wal")
+        data = bytearray(wal.read_bytes()[:32 + 24 + 4096])
+        data[36:40] = bytes(4)
+        big = data[3] == 0x83
+        checksum = wal_checksum(data[56:], big, wal_checksum(data[32:40], big, wal_checksum(data[:24], big)))
+        struct.pack_into(">2I", data, 48, *checksum)
+        wal.write_bytes(data)
+        result = run_cli(["--compare", fx["src_root"], fx["dst_root"]], expect_ok=False, use_test_build=True,
+                         env_extra={"WECHAT_RECOVERY_TEST_WECHAT_RUNNING": "1"})
+        self.assertEqual(result["code"], "wal_uncommitted")
+        self.assertIn("⌘Q", result["error"])
+
     def test_encrypted_copy_uses_supplied_key(self):
         set_reserve_80(self.shard)
         plain = self.shard.read_bytes()
@@ -525,14 +697,14 @@ class PreviewTests(unittest.TestCase):
         keys = self.root / "synthetic-key.json"
         def write_key(value):
             keys.write_text(json.dumps({"keys": {self.shard.name: {"enc_key": value.hex()}}}))
-        self.run_app(success=False)
+        self.run_compare(success=False)
         write_key(bytes(32))
-        self.run_app(flags=("--source-keys", keys), success=False)
+        self.run_compare(flags=("--source-keys", keys), success=False)
         write_key(key)
-        self.assertEqual(self.run_app(flags=("--source-keys", keys))["counts"]["missing"], 5)
+        self.assertEqual(self.run_compare(flags=("--source-keys", keys))["counts"]["missing"], 5)
         encrypted[-1] ^= 1
         self.shard.write_bytes(encrypted)
-        self.run_app(flags=("--source-keys", keys), success=False)
+        self.run_compare(flags=("--source-keys", keys), success=False)
 
 
 class CoreEngineAndSafetyTests(unittest.TestCase):
@@ -652,7 +824,8 @@ class CoreEngineAndSafetyTests(unittest.TestCase):
         enc_wal = encrypt_wal_bytes(plain_wal, key, salt)
         fx["dst_db"].write_bytes(enc_main)
         wal_path.write_bytes(enc_wal)
-        record_wal_pair(fx["dst_db"])
+        update_wal_index(fx["dst_db"], enc_wal)
+        Path(str(wal_path) + "-pair.json").unlink()
         orig_ivs = [enc_main[o + 4016:o + 4032] for o in range(0, len(enc_main), 4096)]
 
         key_file = self.root / "enc_target_keys.json"
@@ -842,13 +1015,22 @@ class CoreEngineAndSafetyTests(unittest.TestCase):
         err_main = run_cli(["--apply", plan2["planPath"], "--backup-root", self.backups], expect_ok=False)
         self.assertEqual(err_main.get("code"), "target_drifted")
 
-        # Gate 4: Forbid apply to built-in Demo bundle
-        demo_dir = APP / "Contents/Resources/Demo"
+        # Gate 4: Forbid apply to the walkthrough sample, even if the plan flag is edited.
+        demo_dir = self.root / "demo"
+        subprocess.run([sys.executable, "-B", str(Path(demo.__file__)), str(demo_dir)], check=True)
         demo_accounts = sorted(demo_dir.iterdir())
+        sample_report = run_cli(["--compare", *demo_accounts])
+        self.assertEqual(sample_report["counts"]["missing"], 5)
+        self.assertTrue(sample_report["sample"])
         demo_plan = run_cli(["--build-copy", demo_accounts[0], demo_accounts[1], "--output", self.plans / "demo_plan"])
         self.assertTrue(demo_plan["sample"])
         err_demo = run_cli(["--apply", demo_plan["planPath"], "--backup-root", self.backups], expect_ok=False)
         self.assertEqual(err_demo.get("code"), "demo_target_forbidden")
+        sample_plan_file = Path(demo_plan["planPath"])
+        demo_plan["sample"] = False
+        sample_plan_file.write_text(json.dumps(demo_plan))
+        edited_demo = run_cli(["--apply", sample_plan_file, "--backup-root", self.backups], expect_ok=False)
+        self.assertEqual(edited_demo.get("code"), "demo_target_forbidden")
 
         # Gate 4: Symlink path rejected
         real_copy = self.root / "symlink_test_plan"
@@ -1037,45 +1219,64 @@ class CoreEngineAndSafetyTests(unittest.TestCase):
                 self.assertEqual(saved.read_bytes(), changed)
                 self.assertEqual(json.loads(ledger.read_text())["status"], "rolled_back")
 
-    def test_account_switch_and_exit_wipe_loaded_keys(self):
+    def test_key_buffers_wiped_explicitly_and_at_scope_end(self):
         key_file = self.root / "fictional-key.json"
         key_file.write_text(json.dumps({"keys": {"message_0.db": {"enc_key": bytes(range(32)).hex()}}}))
         result = run_cli(["--test-key-lifecycle", key_file, self.root / "message_0.db"],
                          use_test_build=True)
         self.assertTrue(result["cleared"])
 
-    def test_release_binary_excludes_test_switches(self):
-        for arch in ("arm64", "x86_64"):
-            with self.subTest(arch=arch):
-                strings = subprocess.run(["xcrun", "strings", "-a", "-arch", arch, str(BINARY)],
-                                         check=True, capture_output=True).stdout
-                self.assertNotIn(b"WECHAT_RECOVERY_TEST_", strings)
-                self.assertNotIn(b"--test-key-lifecycle", strings)
-                self.assertNotIn(b"save_applied_manifest", strings)
+    def test_same_directory_alias_rejected_and_independent_copy_allowed(self):
+        fx = create_rich_pair(self.root / "directory-identity", add_target_wal_msg=False)
+        original = fx["src_root"]
+        alias = self.root / "source-alias"
+        alias.symlink_to(original, target_is_directory=True)
+        canonical = original.resolve()
+        paths = [alias, original / "db_storage/message", canonical]
+        if canonical.is_relative_to("/private/var"):
+            paths.append(Path("/var") / canonical.relative_to("/private/var"))
+        for other in paths:
+            with self.subTest(other=other):
+                error = run_cli(["--compare", original, other], expect_ok=False)
+                self.assertIn("同一份资料", error["error"])
+        independent = self.root / "independent-target"
+        shutil.copytree(fx["dst_root"], independent)
+        run_cli(["--compare", original, independent])
+
+    def test_release_binary_has_only_system_dependencies_and_no_test_switches(self):
+        arches = audit_binary(BINARY)
+        self.assertIn(platform.machine(), arches)
 
     def test_release_enforces_process_check_even_with_test_environment(self):
         fx = create_rich_pair(self.root / "release-gate", add_target_wal_msg=False)
         plan = run_cli(["--build-copy", fx["src_root"], fx["dst_root"], "--output", self.plans / "release-gate"])
-        pid_fixture = self.root / "WeChatHelper"
-        shutil.copyfile("/bin/sleep", pid_fixture)
-        pid_fixture.chmod(0o700)
         original = fx["dst_db"].read_bytes()
-        child = subprocess.Popen([str(pid_fixture), "30"])
-        try:
-            err = run_cli(["--apply", plan["planPath"], "--backup-root", self.backups],
-                          expect_ok=False, use_test_build=False,
-                          env_extra={"WECHAT_RECOVERY_TEST_WECHAT_RUNNING": "0"})
-            self.assertEqual(err["code"], "wechat_running")
-        finally:
-            child.terminate()
-            child.wait(timeout=10)
+        helper_source = self.root / "fixture.c"
+        helper_source.write_text('#include <stdio.h>\nint main(void) { puts("ready"); fflush(stdout); return getchar() == EOF; }\n')
+        renamed_app = self.root / "Fictional.app/Contents"
+        renamed_helper = renamed_app / "MacOS/RenamedFixture"
+        renamed_helper.parent.mkdir(parents=True)
+        (renamed_app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.tencent.xinWeChat"}))
+        for helper in (self.root / "WeChatHelper", renamed_helper):
+            with self.subTest(helper=helper):
+                subprocess.run(["xcrun", "clang", str(helper_source), "-o", str(helper)], check=True, capture_output=True)
+                child = subprocess.Popen([str(helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    err = run_cli(["--apply", plan["planPath"], "--backup-root", self.backups],
+                                  expect_ok=False, use_test_build=False,
+                                  env_extra={"WECHAT_RECOVERY_TEST_WECHAT_RUNNING": "0"})
+                    self.assertEqual(err["code"], "wechat_running")
+                finally:
+                    child.terminate()
+                    child.communicate(timeout=10)
         self.assertEqual(fx["dst_db"].read_bytes(), original)
         self.assertFalse(list(self.backups.iterdir()) if self.backups.exists() else [])
 
     # ------------------------------------------------------------------
-    # Group 7: All 6 Edge-Case Fixes + lipo / otool Zero External Deps
+    # Group 7: File permission, sorting, key rules, encryption and pairing
     # ------------------------------------------------------------------
-    def test_group7_edge_case_fixes_and_binary_audit(self):
+    def test_group7_edge_cases(self):
         # (1) Permission denied clear guidance + skipping single unreadable sibling dir
         perm_parent = self.root / "perm_scan"
         blocked_dir = perm_parent / "aaa_blocked"
@@ -1088,7 +1289,7 @@ class CoreEngineAndSafetyTests(unittest.TestCase):
         # Direct read on blocked dir -> clear Chinese permission guidance
         err_perm = run_cli(["--list-chats", blocked_dir], expect_ok=False)
         self.assertEqual(err_perm.get("code"), "permission_denied")
-        self.assertIn("完全磁盘访问权限", err_perm["error"])
+        self.assertIn("当前用户有权访问", err_perm["error"])
 
         # Scanning parent skips unreadable sibling and still discovers valid account!
         listed = run_cli(["--list-chats", perm_parent])
@@ -1183,50 +1384,6 @@ class CoreEngineAndSafetyTests(unittest.TestCase):
         )
         self.assertEqual(err_nt.get("code"), "manual_pair_non_text_only")
         self.assertIn("非文字", err_nt["error"])
-
-        # (6) Bundle metadata, lipo universal arches, otool zero non-system dylibs, and ditto round-trip
-        plist = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
-        self.assertEqual(plist["CFBundleIdentifier"], "io.github.khiimori1012.wechat-chat-recovery")
-        self.assertEqual(plist["CFBundleDisplayName"], "微信聊天恢复助手")
-        self.assertEqual(plist["CFBundleName"], "微信聊天恢复助手")
-        self.assertEqual(plist["CFBundleShortVersionString"], "1.0.0")
-
-        archs = subprocess.run(["lipo", "-archs", str(BINARY)], capture_output=True, text=True, check=True).stdout.split()
-        self.assertEqual(set(archs), {"arm64", "x86_64"})
-
-        for arch in ("arm64", "x86_64"):
-            otool_out = subprocess.run(
-                ["otool", "-L", "-arch", arch, str(BINARY)],
-                capture_output=True, text=True, check=True,
-            ).stdout.splitlines()[1:]
-            self.assertTrue(len(otool_out) > 0)
-            for line in otool_out:
-                dep = line.strip().split(" ", 1)[0]
-                self.assertTrue(
-                    dep.startswith("/System/Library/") or dep.startswith("/usr/lib/"),
-                    f"Non-system dependency detected for {arch}: {dep}",
-                )
-
-        # Verify ditto zip/unzip preserves code signature and runnable bundle
-        zip_path = self.root / "roundtrip.zip"
-        unpack_dir = self.root / "roundtrip_unpack"
-        unpack_dir.mkdir()
-        subprocess.run(
-            ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(APP), str(zip_path)],
-            check=True, capture_output=True,
-        )
-        subprocess.run(["ditto", "-x", "-k", str(zip_path), str(unpack_dir)], check=True, capture_output=True)
-        unpacked_app = unpack_dir / APP.name
-        subprocess.run(
-            ["codesign", "--verify", "--strict", "--all-architectures", str(unpacked_app)],
-            check=True, capture_output=True,
-        )
-        demo_accounts = sorted((unpacked_app / "Contents/Resources/Demo").iterdir())
-        unpacked_out = json.loads(subprocess.run(
-            [str(unpacked_app / "Contents/MacOS/ChatRecovery"), "--compare", str(demo_accounts[0]), str(demo_accounts[1])],
-            check=True, capture_output=True, text=True,
-        ).stdout)
-        self.assertEqual(unpacked_out["counts"]["missing"], 5)
 
 
 if __name__ == "__main__":

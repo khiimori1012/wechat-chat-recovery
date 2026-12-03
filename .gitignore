@@ -7,13 +7,8 @@
 .vscode/
 .idea/
 
-# 构建与发布产物
-dist/
-build/
-*.app/
-*.zip
-*.sha256
-*.dmg
+# 本地构建目录
+/build/
 
 # Python 虚拟环境与缓存
 __pycache__/
@@ -32,6 +27,10 @@ venv/
 *key*.json
 *keys*.json
 *secret*
+*.pem
+*.key
+.env
+.env.*
 private/
 backups/
 plans/

@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 int recovery_mac_key(const uint8_t *key, const uint8_t *salt, uint8_t *out);
+int recovery_verify_page(const uint8_t *page, uint32_t number, const uint8_t *mac_key);
 int recovery_decode_page(const uint8_t *page, uint32_t number, const uint8_t *key,
                          const uint8_t *mac_key, uint8_t *out);
 int recovery_encode_page(const uint8_t *plain, uint32_t number, const uint8_t *key,

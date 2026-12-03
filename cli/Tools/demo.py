@@ -1,4 +1,4 @@
-"""Create two fictional WeChat-shaped SQLite fixtures. This script runs at build time."""
+"""Create two fictional WeChat-shaped SQLite fixtures. Run it explicitly to create read-only demonstration inputs."""
 from datetime import datetime, timezone
 from hashlib import md5
 from pathlib import Path
@@ -51,5 +51,8 @@ def make_account(root, owner, peer, target):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
+    root.mkdir(parents=True, exist_ok=False)
     make_account(root, FIRST, SECOND, False)
     make_account(root, SECOND, FIRST, True)
+    for account in root.iterdir():
+        (account / "db_storage/message/.wechat-recovery-demo").touch(exist_ok=False)

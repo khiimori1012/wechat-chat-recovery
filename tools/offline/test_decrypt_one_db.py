@@ -85,8 +85,8 @@ def fixture():
     return plain, encrypt_pages(plain)
 
 
-def encrypt_pages(plain):
-    mac_key = hashlib.pbkdf2_hmac("sha512", KEY, bytes(value ^ 0x3A for value in SALT), 2, 32)
+def encrypt_pages(plain, salt=SALT):
+    mac_key = hashlib.pbkdf2_hmac("sha512", KEY, bytes(value ^ 0x3A for value in salt), 2, 32)
     encrypted = bytearray()
     for index in range(2):
         number = index + 1
@@ -95,7 +95,7 @@ def encrypt_pages(plain):
         iv = hashlib.sha256(f"artificial-page-{number}".encode()).digest()[:16]
         ciphertext = AES.new(KEY, AES.MODE_CBC, iv).encrypt(page[start:4016])
         tag = hmac.new(mac_key, ciphertext + iv + struct.pack("<I", number), hashlib.sha512).digest()
-        encrypted.extend((SALT if number == 1 else b"") + ciphertext + iv + tag)
+        encrypted.extend((salt if number == 1 else b"") + ciphertext + iv + tag)
     return bytes(encrypted)
 
 
@@ -130,7 +130,7 @@ class SyntheticValidation(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
 
-    def committed_encrypted_log(self):
+    def committed_encrypted_log(self, page_salt=SALT):
         changed = bytearray(self.plain[4096:])
         row = record([None, 1700000050, WAL_BODY])
         cell = varint(len(row)) + varint(8) + row
@@ -139,7 +139,7 @@ class SyntheticValidation(unittest.TestCase):
         changed[3:7] = struct.pack(">HH", 2, offset)
         changed[10:12] = struct.pack(">H", offset)
         changed[offset:first_cell] = cell
-        page = encrypt_pages(self.plain[:4096] + changed)[4096:]
+        page = encrypt_pages(self.plain[:4096] + changed, salt=page_salt)[4096:]
 
         salts = (18, 72)
         header = struct.pack(">6I", 0x377F0682, 3007000, 4096, 0, *salts)
@@ -217,6 +217,33 @@ class SyntheticValidation(unittest.TestCase):
                              [(BODY,), (WAL_BODY,)])
         self.assertEqual(self.db.read_bytes(), before)
         self.assertEqual(wal.read_bytes(), committed)
+
+    def test_encrypted_wal_without_pair_must_pass_page_authentication(self):
+        wal = self.db.with_name(self.db.name + "-wal")
+        original = self.db.read_bytes()
+        for salt in (SALT, bytes(range(64, 80))):
+            with self.subTest(same_database_salt=salt == SALT):
+                data = self.committed_encrypted_log(page_salt=salt)
+                wal.write_bytes(data)
+                candidate = self.root / "staged" / self.db.name
+                out, summary = verified_wal_view.view(self.db, candidate)
+                self.assertEqual(out, candidate)
+                self.assertEqual(summary["last_committed_frame"], 1)
+                if salt == SALT:
+                    self.assertTrue(decrypt_one(out, self.keys, self.out, self.report)["verified"])
+                    with contextlib.closing(sqlite3.connect(self.out.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                        self.assertEqual(db.execute(f"SELECT message_content FROM {TABLE} ORDER BY local_id").fetchall(),
+                                         [(BODY,), (WAL_BODY,)])
+                    self.out.unlink()
+                    self.report.unlink()
+                else:
+                    with self.assertRaisesRegex(ValidationError, "page_authentication_failed"):
+                        decrypt_one(out, self.keys, self.out, self.report)
+                    self.assertFalse(self.out.exists())
+                    self.assertFalse(self.report.exists())
+                candidate.unlink()
+                self.assertEqual(self.db.read_bytes(), original)
+                self.assertEqual(wal.read_bytes(), data)
 
     def test_empty_or_linked_wal_has_distinct_behavior(self):
         wal = self.db.with_name(self.db.name + "-wal")
@@ -401,7 +428,7 @@ class SyntheticWAL(unittest.TestCase):
         self.shm = Path(str(self.database) + "-shm")
         self.proof = Path(str(self.wal) + "-pair.json")
 
-    def snapshot(self, name):
+    def snapshot(self, name, second_commit=False):
         db = self.root / (name + ".db")
         wal = Path(str(db) + "-wal")
         shm = Path(str(db) + "-shm")
@@ -415,6 +442,9 @@ class SyntheticWAL(unittest.TestCase):
             conn.execute("INSERT INTO sample VALUES (?)", ("in-log-" + name,))
             conn.execute("CREATE INDEX example ON sample(body)")
             conn.commit()
+            if second_commit:
+                conn.execute("INSERT INTO sample VALUES (?)", ("later-in-log-" + name,))
+                conn.commit()
             files = [p.read_bytes() for p in (db, wal, shm)]
         for path, data in zip((db, wal, shm), files):
             path.write_bytes(data)
@@ -449,14 +479,125 @@ class SyntheticWAL(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in files], before)
 
     def test_wrong_log_or_complete_foreign_pair_is_rejected(self):
-        self.proof.unlink()
-        self.assert_rejected()
-        self.record_pair(self.database)
         for suffix in ("-wal", "-shm"):
             Path(str(self.database) + suffix).write_bytes(Path(str(self.other) + suffix).read_bytes())
         self.assert_rejected()
         self.proof.write_bytes(Path(str(self.other) + "-wal-pair.json").read_bytes())
         self.assert_rejected()
+
+    def test_checkpoint_tails_are_skipped_without_pair_record(self):
+        self.proof.unlink()
+        original_wal = self.wal.read_bytes()
+        frame_size = verified_wal_view.FRAME_SIZE
+        salt, = struct.unpack_from(">I", original_wal, 16)
+        old_frame = bytearray(original_wal[32:32 + frame_size - 97])
+        struct.pack_into(">I", old_frame, 8, (salt - 1) & 0xffffffff)
+        self.wal.write_bytes(original_wal + old_frame)
+        out, summary = verified_wal_view.view(self.database, self.destination)
+        self.assertEqual(summary["tail"], "older generation")
+        with contextlib.closing(sqlite3.connect(out.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT body FROM sample ORDER BY rowid").fetchall(),
+                             [("first",), ("in-log-first",)])
+        self.destination.unlink()
+        original_shm = self.shm.read_bytes()
+        self.shm.unlink()
+        with self.assertRaisesRegex(ValueError, "旧尾"):
+            verified_wal_view.view(self.database, self.destination)
+        self.record_pair(self.database)
+        with self.assertRaisesRegex(ValueError, "旧尾"):
+            verified_wal_view.view(self.database, self.destination)
+        self.assertFalse(self.destination.exists())
+        self.proof.unlink()
+        self.shm.write_bytes(original_shm)
+
+        reset = bytearray(original_wal)
+        struct.pack_into(">I", reset, 16, (salt + 1) & 0xffffffff)
+        endian = ">" if reset[3] == 0x83 else "<"
+        struct.pack_into(">2I", reset, 24, *verified_wal_view.checksum(reset[:24], endian))
+        self.wal.write_bytes(reset)
+        index = bytearray(self.shm.read_bytes())
+        head = bytearray(index[:48])
+        head[32:40] = reset[16:24]
+        struct.pack_into("<4I", head, 16, 0, 0, 0, 0)
+        struct.pack_into("<2I", head, 40, *verified_wal_view.checksum(head[:40], "<"))
+        index[:96] = head * 2
+        self.shm.write_bytes(index)
+        out, summary = verified_wal_view.view(self.database, self.destination)
+        self.assertEqual(summary["last_committed_frame"], 0)
+        self.assertEqual(out.read_bytes(), self.database.read_bytes())
+        self.assertEqual(self.wal.read_bytes(), reset)
+        out.unlink()
+        self.wal.write_bytes(reset[:32])
+        self.shm.unlink()
+        with self.assertRaisesRegex(ValueError, "写入日志"):
+            verified_wal_view.view(self.database, self.destination)
+        self.shm.write_bytes(index)
+        out, summary = verified_wal_view.view(self.database, self.destination)
+        self.assertEqual(summary["last_committed_frame"], 0)
+        self.assertEqual(out.read_bytes(), self.database.read_bytes())
+
+    def test_salt_corruption_never_discards_a_committed_wal(self):
+        db = self.snapshot("two-commits", second_commit=True)
+        wal = db.with_name(db.name + "-wal")
+        shm = db.with_name(db.name + "-shm")
+        index = shm.read_bytes()
+        wal.with_name(wal.name + "-pair.json").unlink()
+        shm.unlink()
+        before = db.read_bytes()
+        original = wal.read_bytes()
+        frame_size = verified_wal_view.FRAME_SIZE
+        first_commit = next(offset for offset in range(32, len(original), frame_size)
+                            if struct.unpack_from(">I", original, offset + 4)[0])
+        after_commit = first_commit + frame_size
+        self.assertLess(after_commit, len(original))
+        out, _ = verified_wal_view.view(db, self.destination)
+        with contextlib.closing(sqlite3.connect(out.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            self.assertEqual(connection.execute("SELECT body FROM sample ORDER BY rowid").fetchall(),
+                             [("two-commits",), ("in-log-two-commits",), ("later-in-log-two-commits",)])
+        out.unlink()
+
+        for offset in (32, after_commit):
+            with self.subTest(frame_offset=offset):
+                damaged = bytearray(original)
+                damaged[offset + 12] ^= 1
+                wal.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, "写入日志"):
+                    verified_wal_view.view(db, self.destination)
+                self.assertFalse(self.destination.exists())
+                self.assertEqual(db.read_bytes(), before)
+                self.assertEqual(wal.read_bytes(), damaged)
+        # This index still corroborates the first commit, so the frame's checksum must catch the damage.
+        header = bytearray(index[:48])
+        struct.pack_into("<4I", header, 16, (after_commit - 32) // frame_size,
+                         *struct.unpack_from(">I", original, first_commit + 4),
+                         *struct.unpack_from(">2I", original, first_commit + 16))
+        struct.pack_into("<2I", header, 40, *verified_wal_view.checksum(header[:40], "<"))
+        shm.write_bytes(header * 2 + index[96:])
+        with self.assertRaisesRegex(ValueError, "写入日志"):
+            verified_wal_view.view(db, self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_native_sqlite_restarts_wal_without_checkpointing_new_commit(self):
+        db = self.root / "sqlite-restart.db"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA page_size=4096")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE fixture(id INTEGER PRIMARY KEY, body BLOB)")
+            conn.executemany("INSERT INTO fixture(body) VALUES(?)", [(bytes(3600),)] * 18)
+            conn.commit()
+            rc, frames, written = conn.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+            self.assertEqual(rc, 0)
+            self.assertEqual(frames, written)
+            conn.execute("UPDATE fixture SET body=? WHERE id=1", (b"\x01" + bytes(3599),))
+            conn.commit()
+            out, summary = verified_wal_view.view(db, self.destination)
+            self.assertEqual(summary["saved_index"], "matches")
+            self.assertGreater(summary["last_committed_frame"], 0)
+            with contextlib.closing(sqlite3.connect(out.as_uri() + "?mode=ro&immutable=1", uri=True)) as checked:
+                self.assertEqual(checked.execute("SELECT COUNT(*) FROM fixture").fetchone(), (18,))
+                self.assertEqual(checked.execute("SELECT substr(body, 1, 1) FROM fixture WHERE id=1").fetchone(),
+                                 (b"\x01",))
 
     def test_invalid_frame_tail_and_shared_index_are_rejected(self):
         original_wal, original_shm = self.wal.read_bytes(), self.shm.read_bytes()

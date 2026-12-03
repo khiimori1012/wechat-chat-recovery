@@ -1,5 +1,4 @@
 import Foundation
-import AppKit
 import Darwin
 
 // MARK: - Gate 1: Strong WeChat Process Detection
@@ -11,22 +10,6 @@ func isWeChatRunning() -> Bool {
         if override == "0" || override == "false" || override == "no" { return false }
     }
     #endif
-    // Layer 1: AppKit running applications (GUI / bundle identifier check)
-    for app in NSWorkspace.shared.runningApplications {
-        if let bid = app.bundleIdentifier {
-            if bid == "com.tencent.xinWeChat" || bid.hasPrefix("com.tencent.xinWeChat.") {
-                return true
-            }
-        }
-        if let exe = app.executableURL?.lastPathComponent,
-           exe == "WeChat" || exe == "WeChatAppEx" || exe == "WeChatHelper" {
-            return true
-        }
-        if let path = app.bundleURL?.path, path.contains("/WeChat.app") {
-            return true
-        }
-    }
-    // Layer 2: Kernel process table via libproc (catches headless helpers/daemons)
     return recovery_wechat_process_running() != 0
 }
 
@@ -68,14 +51,6 @@ private func sameFilesystemObject(_ a: URL, _ b: URL) -> Bool {
         return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
     }
     return false
-}
-
-private func isInsideDemoResource(_ url: URL) -> Bool {
-    guard let demo = Bundle.main.resourceURL?.appendingPathComponent("Demo").standardizedFileURL.resolvingSymlinksInPath().path else {
-        return false
-    }
-    let target = url.standardizedFileURL.resolvingSymlinksInPath().path
-    return target == demo || target.hasPrefix(demo + "/")
 }
 
 #if CHAT_RECOVERY_TEST_HOOKS
@@ -353,13 +328,13 @@ func applyRestorePlan(planInput: URL, backupRootOverride: URL?) throws -> ApplyR
     // Gate 1: Strong WeChat process check.
     try assertWeChatNotRunning()
 
-    // Gate 4 (Part A): Path safety — forbid built-in demo, forbid same source & target, forbid symlinks & verify writable.
+    // Gate 4 (Part A): Protect the walkthrough sample and check target paths.
     let sourceRootURL = URL(fileURLWithPath: plan.sourceRoot)
     let targetRootURL = URL(fileURLWithPath: plan.targetRoot)
     let targetDirURL = URL(fileURLWithPath: plan.targetMessageDir)
 
-    if plan.sample || isInsideDemoResource(targetRootURL) || isInsideDemoResource(targetDirURL) {
-        throw Issue("禁止对内置示例资料执行写回操作。", code: "demo_target_forbidden")
+    if plan.sample || isDemoMessageDirectory(targetDirURL) {
+        throw Issue("禁止对演示样本执行写回操作。", code: "demo_target_forbidden")
     }
     if sameFilesystemObject(sourceRootURL, targetRootURL) ||
         sameFilesystemObject(sourceRootURL, targetDirURL) {
@@ -843,7 +818,7 @@ func rollbackBackup(
     manifest = try loadManifest(from: manifestURL)
     guard canRollback(manifest) else { throw rollbackUnavailable(manifest) }
     guard manifest.targetMessageDir == targetDir.path else {
-        throw Issue("备份账本关联的目标目录已经变化，请重新打开备份列表。")
+        throw Issue("备份账本关联的目标目录已经变化，请重新运行 --list-backups。")
     }
 
     // Check whether target files changed after apply (e.g. WeChat was opened and received new messages).

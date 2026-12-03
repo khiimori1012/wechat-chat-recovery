@@ -1,14 +1,10 @@
-微信聊天恢复助手（WeChat Chat Recovery）
+微信聊天记录离线恢复参考实现（WeChat Chat Recovery）
 Copyright 2026 khiimori1012
 
-本项目依据 Apache License, Version 2.0 授权发布（详见 LICENSE 文件）。
+按 Apache License, Version 2.0 授权使用，详见 LICENSE。
 
-第三方组件与依赖说明：
-1. 桌面端应用（desktop/）仅链接 macOS 操作系统自带框架与标准库
-   （AppKit、SwiftUI、Foundation、CryptoKit、Security、CommonCrypto、libsqlite3、libSystem），
-   不打包任何第三方闭源或开源动态库。
-2. Python 离线核验脚本（tools/offline/）为可选开发者脚本，运行时可选依赖第三方库
-   pycryptodome（遵循 BSD-2-Clause 及部分 Public Domain 许可，详见其上游发布包许可说明）。
+命令行核心链接 macOS 自带的 Foundation、CoreFoundation、CryptoKit、Security、
+CommonCrypto、SQLite 和系统标准库。Python 离线工具依赖第三方库 pycryptodome，
+其许可详见上游发布包。
 
-商标声明：
-“微信”“WeChat”为腾讯公司注册商标。本项目为独立开源工具，与腾讯公司无任何关联或官方背书。
+微信、WeChat 为腾讯公司商标。本项目是独立的参考实现。

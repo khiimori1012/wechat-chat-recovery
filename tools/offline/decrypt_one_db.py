@@ -65,20 +65,30 @@ def require_no_unmerged_wal(db):
 
 
 def load_single_key(keys_path, db_path):
-    if keys_path.is_symlink() or not keys_path.is_file():
-        raise ValidationError("key_file_not_regular")
-    if keys_path.stat().st_mode & 0o077:
-        raise ValidationError("key_file_permissions_not_private")
-    if keys_path.stat().st_size > 65536:
-        raise ValidationError("key_manifest_too_large")
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValidationError("invalid_key_manifest")
+        return fields
+
     raw = bytearray(65537)
     try:
-        with keys_path.open("rb", buffering=0) as stream:
+        fd = os.open(keys_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValidationError("key_file_not_regular")
+            if info.st_mode & 0o077:
+                raise ValidationError("key_file_permissions_not_private")
+            if info.st_size > 65536:
+                raise ValidationError("key_manifest_too_large")
             count = stream.readinto(raw)
         if count > 65536:
             raise ValidationError("key_manifest_too_large")
         del raw[count:]
-        manifest = json.loads(raw)
+        manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    except OSError:
+        raise ValidationError("key_file_not_regular") from None
     except (ValueError, UnicodeError):
         raise ValidationError("invalid_key_manifest") from None
     finally:
@@ -100,6 +110,17 @@ def load_single_key(keys_path, db_path):
     if not isinstance(key_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex):
         raise ValidationError("invalid_raw_key_length")
     return bytearray.fromhex(key_hex)
+
+
+def page_mac_key(key, first_page):
+    return bytearray(hashlib.pbkdf2_hmac(
+        "sha512", key, bytes(value ^ 0x3A for value in first_page[:16]), 2, 32))
+
+
+def page_authenticated(page, number, mac_key):
+    start = 16 if number == 1 else 0
+    expected = hmac.new(mac_key, page[start:4032] + struct.pack("<I", number), hashlib.sha512).digest()
+    return hmac.compare_digest(expected, page[4032:PAGE_SIZE])
 
 
 def sqlite_report(path):
@@ -185,16 +206,14 @@ def decrypt_one(db_path, keys_path, out_path, report_path):
             first = reader.read(PAGE_SIZE)
             if len(first) != PAGE_SIZE or first.startswith(SQLITE_HEADER):
                 raise ValidationError("encrypted_database_required")
-            mac_key = bytearray(hashlib.pbkdf2_hmac(
-                "sha512", key, bytes(value ^ 0x3A for value in first[:16]), 2, 32))
+            mac_key = page_mac_key(key, first)
             for number in range(1, size // PAGE_SIZE + 1):
                 page = first if number == 1 else reader.read(PAGE_SIZE)
                 if len(page) != PAGE_SIZE:
                     raise ValidationError("database_changed_or_truncated")
                 digest.update(page)
                 start = 16 if number == 1 else 0
-                expected = hmac.new(mac_key, page[start:4032] + struct.pack("<I", number), hashlib.sha512).digest()
-                if not hmac.compare_digest(expected, page[4032:4096]):
+                if not page_authenticated(page, number, mac_key):
                     raise ValidationError("page_authentication_failed")
                 plain = AES.new(key, AES.MODE_CBC, page[4016:4032]).decrypt(page[start:4016])
                 decoded = (SQLITE_HEADER if number == 1 else b"") + plain + bytes(RESERVE)

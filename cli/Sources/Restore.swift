@@ -558,14 +558,6 @@ private func filesByteEqual(_ a: URL, _ b: URL) throws -> Bool {
     }
 }
 
-private func isInsideDemoBundle(_ url: URL) -> Bool {
-    guard let demo = Bundle.main.resourceURL?.appendingPathComponent("Demo").standardizedFileURL.resolvingSymlinksInPath().path else {
-        return false
-    }
-    let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
-    return resolved == demo || resolved.hasPrefix(demo + "/")
-}
-
 // MARK: - Main Offline Copy Builder
 
 func buildRestoreCopy(
@@ -906,7 +898,7 @@ func buildRestoreCopy(
         try ensurePrivateDirectory(planDir)
     }
     let planPath = planDir.appendingPathComponent("plan.json")
-    let sample = isInsideDemoBundle(source.location.root) || isInsideDemoBundle(target.location.root)
+    let sample = isDemoMessageDirectory(source.location.messageDir) || isDemoMessageDirectory(target.location.messageDir)
 
     var artifacts: [CopyArtifact] = []
     var independentDecryptionVerified = false

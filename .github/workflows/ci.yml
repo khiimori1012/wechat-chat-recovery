@@ -1,4 +1,4 @@
-name: macOS Build, Test & Hygiene Check
+name: Command-line Build, Tests and Hygiene
 
 on:
   push:
@@ -8,11 +8,10 @@ on:
   workflow_dispatch:
 
 jobs:
-  verify:
-    runs-on: macos-15
+  hygiene-and-python:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Privacy and repository hygiene scan
         run: |
@@ -26,12 +25,15 @@ jobs:
           errors = []
 
           for path in root.rglob("*"):
-              if ".git" in path.parts or "dist" in path.parts:
+              if path.parts[0] in {".git", "build", ".venv", "venv"}:
                   continue
               if not path.is_file():
                   continue
               if path.suffix.lower() in forbidden_ext or path.name.endswith(("-wal", "-shm", "-journal")):
-                  errors.append(f"Forbidden database artifact committed: {path}")
+                  errors.append(f"Forbidden database artifact: {path}")
+                  continue
+              if path.suffix.lower() in {".pem", ".key"} or path.name == ".env" or path.name.startswith(".env."):
+                  errors.append(f"Forbidden secret file: {path}")
                   continue
               if path.suffix.lower() in {".png", ".icns", ".zip", ".jpg", ".jpeg"}:
                   continue
@@ -53,28 +55,23 @@ jobs:
           print("Hygiene scan passed: clean repository.")
           PY
 
-      - name: Build universal macOS app bundle and zip
-        run: |
-          python3 -B desktop/Tools/build.py --force
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-      - name: Verify SHA-256 and ditto unpack integrity
+      - name: Test offline tools with synthetic data
         run: |
-          cd dist
-          shasum -a 256 -c WeChatChatRecovery-1.0.0-macOS.zip.sha256
-          TMP_UNPACK="$(mktemp -d)"
-          trap 'rm -rf "$TMP_UNPACK"' EXIT
-          ditto -x -k WeChatChatRecovery-1.0.0-macOS.zip "$TMP_UNPACK"
-          APP="$TMP_UNPACK/微信聊天恢复助手.app"
-          codesign --verify --strict --all-architectures "$APP"
-          lipo -archs "$APP/Contents/MacOS/ChatRecovery"
-          otool -L "$APP/Contents/MacOS/ChatRecovery"
-
-      - name: Run full desktop automated test suite
-        run: |
-          python3 -B desktop/Tests/check.py "./dist/微信聊天恢复助手.app" -v
-
-      - name: Install Python offline script dependencies and run synthetic tests
-        run: |
-          python3 -m pip install --upgrade pip
           python3 -m pip install -r tools/offline/requirements.txt
           python3 -B tools/offline/test_decrypt_one_db.py
+          python3 -B tools/offline/test_verify_one_key.py
+          python3 -B tools/offline/test_capture_one_key.py
+
+  macos-cli-verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and audit the macOS command-line program
+        run: python3 -B cli/Tools/build.py --force --universal
+
+      - name: Test the command-line program with synthetic data
+        run: python3 -B cli/Tests/check.py "./build/wechat-chat-recovery" -v
